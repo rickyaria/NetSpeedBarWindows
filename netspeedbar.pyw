@@ -29,6 +29,8 @@ from pathlib import Path
 import psutil
 from PIL import Image, ImageDraw, ImageFont, ImageTk
 
+import dock
+
 APP_NAME = "NetSpeedBar"
 APP_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / APP_NAME
@@ -39,6 +41,7 @@ RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 TICK_MS = 1000              # speed sample interval
 TOPMOST_MS = 700            # z-order check
 RELAYOUT_MS = 30000         # dock re-measure
+DOCK_MS = 1000              # follow AIUsageBar / weather edge
 SAVE_EVERY = 60             # seconds between writes of today's totals
 PANEL_CLOSE_MS = 1200
 HISTORY = 60                # seconds of graph
@@ -249,6 +252,56 @@ def is_taskbar(hwnd):
         return False
 
 
+# -- fullscreen detection ---------------------------------------------------
+# A topmost strip would otherwise sit on top of games, videos and F11 browsers.
+
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.MonitorFromWindow.restype = wintypes.HANDLE
+user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+MONITOR_DEFAULTTONEAREST = 2
+SW_HIDE, SW_SHOWNOACTIVATE = 0, 4
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+
+def fullscreen_over(own_hwnd):
+    """Is the foreground window fullscreen on the monitor `own_hwnd` is on?
+
+    Maximised windows stop at the taskbar (the work area), so only a window
+    that covers the whole monitor counts. The desktop and the shell itself
+    (explorer: taskbar, Progman, WorkerW) never count.
+    """
+    try:
+        fg = user32.GetForegroundWindow()
+        if not fg or fg == own_hwnd or window_pid(fg) == os.getpid():
+            return False
+        if user32.IsIconic(fg) or not user32.IsWindowVisible(fg):
+            return False
+        name = ctypes.create_unicode_buffer(64)
+        user32.GetClassNameW(fg, name, 64)
+        if name.value in ("Progman", "WorkerW") or is_taskbar(fg):
+            return False
+        mon = user32.MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST)
+        if mon != user32.MonitorFromWindow(own_hwnd, MONITOR_DEFAULTTONEAREST):
+            return False
+        info = MONITORINFO()
+        info.cbSize = ctypes.sizeof(MONITORINFO)
+        if not user32.GetMonitorInfoW(mon, ctypes.byref(info)):
+            return False
+        rect = wintypes.RECT()
+        if not user32.GetWindowRect(fg, ctypes.byref(rect)):
+            return False
+        m = info.rcMonitor
+        return (rect.left <= m.left and rect.top <= m.top
+                and rect.right >= m.right and rect.bottom >= m.bottom)
+    except Exception:
+        return False
+
+
 def covering_window(hwnd, rect):
     try:
         point = wintypes.POINT((rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2)
@@ -388,8 +441,10 @@ class NetSpeedBar:
         self.panel_open = False
         self._panel_close_job = None
         self._drag = None
+        self._fs_hidden = False
         self._last_save = time.time()
         self.panel_hitboxes = []
+        self.dock = dock.Dock()
 
         self.root = tk.Tk()
         self.root.withdraw()
@@ -432,6 +487,7 @@ class NetSpeedBar:
         for delay in (800, 2000, 5000, 12000, 25000):
             self.root.after(delay, self._relayout)
         self.root.after(RELAYOUT_MS, self._relayout_loop)
+        self.root.after(DOCK_MS, self._dock_tick)
 
     # -- geometry -----------------------------------------------------------
 
@@ -455,14 +511,14 @@ class NetSpeedBar:
             # Default spot (chosen 17 Oct 2026): 450 logical px (675 px at
             # 150 %) left of the taskbar's right edge.
             x = rect[2] - round(450 * self.scale)
-            try:
-                with open(AIUSAGE_CONFIG, "r", encoding="utf-8") as fh:
-                    other_x = json.load(fh).get("x")
-                if other_x is not None:
-                    # 85.33 = this strip (STRIP_W 80) + the 8 px gap at 150 %
-                    x = int(other_x) - round(85.33 * self.scale)
-            except (OSError, ValueError, TypeError):
-                pass
+            gap = round(dock.GAP * self.scale)
+            # Sit just left of the Claude strip wherever it really is; without
+            # it, just left of the weather button (or the tray).
+            other = dock.aiusage_strip_rect()
+            if other is not None:
+                x = other[0] - gap - w
+            elif self.dock.edge is not None and rect[0] < self.dock.edge <= rect[2]:
+                x = self.dock.edge - gap - w
         else:
             x = self.root.winfo_screenwidth() - round(450 * self.scale)
             y = self.root.winfo_screenheight() - h - round(8 * self.scale)
@@ -491,6 +547,20 @@ class NetSpeedBar:
     def _relayout_loop(self):
         self._relayout()
         self.root.after(RELAYOUT_MS, self._relayout_loop)
+
+    def _dock_tick(self):
+        """Follow the Claude strip / weather edge as they move."""
+        try:
+            if (self.config.get("x") is None and not self._drag
+                    and not self._fs_hidden):
+                x, y = self._default_position()
+                if (x, y) != (self.root.winfo_x(), self.root.winfo_y()):
+                    self._place()
+                    if self.panel_open:
+                        self._draw_panel()
+        except Exception:
+            pass
+        self.root.after(DOCK_MS, self._dock_tick)
 
     def _apply_opacity(self):
         alpha = max(35, min(100, int(self.config.get("opacity", 100)))) / 100.0
@@ -676,7 +746,19 @@ class NetSpeedBar:
 
     def _keep_on_top(self):
         hwnd = self._hwnd(self.root)
-        rect = (self.root.winfo_rootx(), self.root.winfo_rooty(),
+        if fullscreen_over(hwnd):
+            if not self._fs_hidden:
+                self._fs_hidden = True
+                self._hide_panel()
+            if user32.IsWindowVisible(hwnd):
+                user32.ShowWindow(hwnd, SW_HIDE)
+            self.root.after(TOPMOST_MS, self._keep_on_top)
+            return
+        if self._fs_hidden:
+            self._fs_hidden = False
+            user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+            user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_FLAGS)
+        rect =(self.root.winfo_rootx(), self.root.winfo_rooty(),
                 self.root.winfo_rootx() + self.root.winfo_width(),
                 self.root.winfo_rooty() + self.root.winfo_height())
         covered = covering_window(hwnd, rect)
